@@ -1,0 +1,20 @@
+{
+  "idle": {
+    "id": "167210098",
+    "name": "Desk Light Happy",
+    "filename": "Desk-Light-Happy.bin",
+    "sha256": "30b4c2a570c7fae312e3027610a90707c781c20def8fb7a9dd9c2a0a4881ea4b"
+  },
+  "working": {
+    "id": "167210099",
+    "name": "Desk Light Focus",
+    "filename": "Desk-Light-Focus.bin",
+    "sha256": "bb5cb0d6c5e5f45bba8882cd1af3f8bc1ffcec6ea156759d3d78b3befa34f994"
+  },
+  "attention": {
+    "id": "167210100",
+    "name": "Desk Light Frown",
+    "filename": "Desk-Light-Frown.bin",
+    "sha256": "94335ab735645bc86024f5083de3dcf5478bdf437cff00f31036da6ba26584ce"
+  }
+}

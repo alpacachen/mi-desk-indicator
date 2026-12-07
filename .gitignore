@@ -1,0 +1,21 @@
+# Local environment and macOS build artifacts
+.DS_Store
+__pycache__/
+.venv/
+venv/
+.env
+.env.*
+*.app/
+*.zip
+*.log
+*.sqlite3*
+device.json
+preferences.json
+status.json
+
+# Keep the published set of watchfaces and their source.
+watchfaces/*.bin
+!watchfaces/Desk-Light-Happy.bin
+!watchfaces/Desk-Light-Focus.bin
+!watchfaces/Desk-Light-Frown.bin
+watchfaces/*.rgba

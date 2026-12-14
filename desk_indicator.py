@@ -102,54 +102,106 @@ async def select_face(band, state):
     raise RuntimeError(f"手环未确认表盘 {name}，请运行 install_faces.py check")
 
 
+RETRY_DELAYS = (1, 2, 4, 8, 15)
+PROBE_INTERVAL = 120
+
+
+def restart_due(timeouts):
+    # Only exit under our KeepAlive job. A band left at home should not
+    # cause constant process restarts, even across launchd invocations.
+    if timeouts < 5 or os.getenv("XPC_SERVICE_NAME") != "local.mi-desk-indicator":
+        return False
+    marker = RUNTIME / "last-ble-restart"
+    try:
+        if marker.exists() and 0 <= time.time() - marker.stat().st_mtime < 900:
+            return False
+        marker.touch()
+    except OSError:
+        return False
+    return True
+
+
+async def close_band(band):
+    if band is not None:
+        with suppress(Exception):
+            await asyncio.wait_for(band.disconnect(), 3)
+
+
 async def watch(open_band, connection_errors):
-    band = None
-    applied = None
-    state = None
+    band = state = applied = switch_seconds = last_error = None
     sources = {}
-    switch_seconds = None
-    last_error = None
-    retry_at = 0
+    failures = timeouts = 0
+    last_contact = last_poll = 0
+
+    def report(connection):
+        try:
+            publish_status(connection, state, applied, sources, switch_seconds, last_error)
+        except OSError as error:
+            print(f"Status file unavailable: {error}", file=sys.stderr, flush=True)
+
+    async def connecting():
+        # The menu bar considers status older than 22 seconds stale.
+        while True:
+            report("connecting")
+            await asyncio.sleep(5)
+
     try:
         while True:
             try:
+                if band is not None and not band.client.is_connected:
+                    await close_band(band)
+                    band = applied = switch_seconds = None
+                if band is None:
+                    ticker = asyncio.create_task(connecting())
+                    try:
+                        async with asyncio.timeout(55):
+                            band, _, _ = await open_band(rescan=failures > 0)
+                    finally:
+                        ticker.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await ticker
+                    last_contact = last_poll = time.time()
+                # Re-read after connecting: the agent may have finished meanwhile.
                 state, sources = await asyncio.to_thread(read_sources)
-                if band is None or not band.client.is_connected:
-                    if time.monotonic() >= retry_at:
-                        publish_status("connecting", state, applied, sources, switch_seconds)
-                        band, _, _ = await open_band()
-                        applied = None
-                        state, sources = await asyncio.to_thread(read_sources)
-                if band is not None and band.client.is_connected and state is not None and state != applied:
-                    publish_status("connected", state, applied, sources, switch_seconds)
+                now = time.time()
+                if state is not None and state != applied:
                     switch_seconds = await select_face(band, state)
                     applied = state
+                    last_contact = time.time()
+                elif now - last_contact >= PROBE_INTERVAL or now - last_poll > 15 or now < last_poll:
+                    # A stale CoreBluetooth connection can survive sleep. A read
+                    # checks the live session without changing the face or buzzing.
+                    await asyncio.wait_for(band.battery(), 5)
+                    last_contact = time.time()
+                last_poll = time.time()
+                if not band.client.is_connected:
+                    raise ConnectionError("蓝牙连接已断开")
             except connection_errors as error:
-                if band is not None:
-                    with suppress(Exception):
-                        await asyncio.wait_for(band.disconnect(), 3)
-                    band = None
-                retry_at = time.monotonic() + 6
+                await close_band(band)
+                band = applied = switch_seconds = None
+                failures += 1
+                timeouts = timeouts + 1 if isinstance(error, TimeoutError) else 0
+                message = str(error) or ("手环连接超时" if timeouts else type(error).__name__)
+                if message != last_error or failures % 20 == 0:
+                    print(f"第 {failures} 次连接失败，自动重试中：{message}", file=sys.stderr, flush=True)
+                last_error = message
+                report("disconnected")
+                if restart_due(timeouts):
+                    raise RuntimeError("连续超时，由 launchd 重启手环后台")
+                await asyncio.sleep(RETRY_DELAYS[min(failures, len(RETRY_DELAYS)) - 1])
+                continue
+            except (ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
                 message = str(error) or type(error).__name__
                 if message != last_error:
                     print(message, file=sys.stderr, flush=True)
                 last_error = message
-            except (ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-                message = str(error)
-                if message != last_error:
-                    print(message, file=sys.stderr, flush=True)
-                last_error = message
             else:
+                failures = timeouts = 0
                 last_error = None
-            connection = "connected" if band is not None and band.client.is_connected else "disconnected"
-            try:
-                publish_status(connection, state, applied, sources, switch_seconds, last_error)
-            except OSError as error:
-                print(f"Status file unavailable: {error}", file=sys.stderr, flush=True)
+            report("connected" if band is not None and band.client.is_connected else "disconnected")
             await asyncio.sleep(0.6)
     finally:
-        if band is not None:
-            await band.disconnect()
+        await close_band(band)
 
 
 async def main(once):

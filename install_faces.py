@@ -13,56 +13,92 @@ from band_config import (
 
 
 sys.path.insert(0, str(RUNTIME / "vendor/mibandlinux-source"))
+_pending_acks = set()
 
 
-async def open_band(credentials=None):
+def serialize_acks(channel):
+    from bleak.exc import BleakError
+
+    # Bleak tracks a single pending write per characteristic. Two overlapping
+    # replies can otherwise orphan the first future, even during authentication.
+    lock = asyncio.Lock()
+
+    async def send(data):
+        async with lock:
+            if not channel.client.is_connected:
+                return
+            try:
+                await asyncio.wait_for(channel._raw_write(data), 5)
+            except (BleakError, TimeoutError) as error:
+                if channel.client.is_connected:
+                    print(f"手环应答写入失败：{type(error).__name__}", file=sys.stderr, flush=True)
+
+    def queue(data):
+        task = asyncio.create_task(send(data))
+        _pending_acks.add(task)
+        task.add_done_callback(_pending_acks.discard)
+
+    channel._bg_write = queue
+
+
+async def find_band(address, rescan):
     from Foundation import NSUUID
     from bleak import BleakScanner
     from bleak.backends.corebluetooth.CentralManagerDelegate import CentralManagerDelegate
     from bleak.backends.device import BLEDevice
     from bleak.exc import BleakError
-    from mibandlinux import client
 
-    address, key = credentials or load_device()
     manager = CentralManagerDelegate()
     await asyncio.wait_for(manager.wait_until_ready(), 8)
     cached = manager.central_manager.retrievePeripheralsWithIdentifiers_(
         [NSUUID.alloc().initWithUUIDString_(address)]
     )
-    if cached:
-        peripheral = cached[0]
-        device = BLEDevice(address, peripheral.name(), (peripheral, manager))
-    else:
-        device = await BleakScanner.find_device_by_filter(
-            lambda discovered, _: discovered.address.upper() == address, timeout=12,
-        )
-        if device is None:
+    # A saved UUID can outlive a working connection. Prefer a fresh discovery
+    # on retry, but a band already connected to macOS may not advertise.
+    if rescan or not cached:
+        try:
+            device = await BleakScanner.find_device_by_filter(
+                lambda discovered, _: discovered.address.upper() == address, timeout=4 if cached else 12,
+            )
+        except (BleakError, TimeoutError):
+            if not cached:
+                raise
+            device = None
+        if device is not None:
+            return device
+        if not cached:
             raise RuntimeError("找不到手环，请检查距离、Mac 蓝牙权限和手机连接")
-        peripheral = device.details[0]
+    peripheral = cached[0]
+    return BLEDevice(address, peripheral.name(), (peripheral, manager))
+
+
+async def open_band(credentials=None, *, rescan=False):
+    from mibandlinux import client
+
+    address, key = credentials or load_device()
+    device = await find_band(address, rescan)
+    peripheral = device.details[0]
 
     async def mac_device(requested_address):
         if requested_address.upper() == address:
             return device
 
-    # The upstream client accepts an already discovered device through this lookup.
+    original_channel = client.Channel
+
+    def mac_channel(*args, **kwargs):
+        channel = original_channel(*args, **kwargs)
+        if channel.name == "cmd-read":
+            serialize_acks(channel)
+        return channel
+
+    # Install the adapters before connect() starts notifications and authentication.
+    band = client.MiBand8(address, key, phone_name="MI 8", region="CN")
     previous = client._bluez_connected_device
     client._bluez_connected_device = mac_device
-    band = client.MiBand8(address, key, phone_name="MI 8", region="CN")
+    client.Channel = mac_channel
     try:
         await asyncio.wait_for(band.connect(), 25)
-        channel = band.ch_read
-
-        async def send_ack(data):
-            try:
-                await channel._raw_write(data)
-            except BleakError:
-                if band.client.is_connected:
-                    raise
-
-        # CoreBluetooth can disconnect with an upstream background ACK still pending.
-        channel._bg_write = lambda data: asyncio.create_task(send_ack(data))
-
-        info = await band.device_info()
+        info = await asyncio.wait_for(band.device_info(), 6)
         if (info.model, info.firmware) != (MODEL, FIRMWARE):
             raise RuntimeError(f"当前设备型号或固件未验证（{info.model} / {info.firmware}）")
         return band, info, peripheral
@@ -74,6 +110,7 @@ async def open_band(credentials=None):
         raise
     finally:
         client._bluez_connected_device = previous
+        client.Channel = original_channel
 
 
 async def install(band, files, peripheral):
